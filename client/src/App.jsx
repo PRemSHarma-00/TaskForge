@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from 'react';
 
-const API = '/api/jobs';
+const API_BASE = import.meta.env.VITE_API_URL || '';
+const API = `${API_BASE}/api/jobs`;
 
 // ── API helper ──────────────────────────
 const api = {

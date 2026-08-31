@@ -13,7 +13,19 @@ const { jobQueue, deadLetterQueue } = require("./src/queues/jobQueue");
 const app = express();
 
 // ── Middleware ──────────────────────────────
-app.use(cors());
+const allowedOrigins = [
+  "http://localhost:3000",
+  "http://localhost:5173",
+  process.env.CLIENT_URL, // Deployed frontend URL (e.g., https://taskforge.vercel.app)
+].filter(Boolean);
+
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    callback(new Error(`CORS: ${origin} not allowed`));
+  },
+  credentials: true,
+}));
 app.use(express.json());
 
 // ── Connect MongoDB ────────────────────────
