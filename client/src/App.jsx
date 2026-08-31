@@ -94,10 +94,18 @@ function CreateJob({ onCreated, onCancel }) {
     setLoading(true);
     try {
       const parsed = JSON.parse(payload);
-      await api.post(API, { name, payload: parsed, priority: Number(priority), simulateFailure });
-      onCreated();
+      const res = await api.post(API, { name, payload: parsed, priority: Number(priority), simulateFailure });
+      if (res.error) {
+        alert(`Error: ${res.error}`);
+      } else {
+        onCreated();
+      }
     } catch (err) {
-      alert('Invalid JSON payload');
+      if (err instanceof SyntaxError) {
+        alert('Invalid JSON payload');
+      } else {
+        alert(`Request failed: ${err.message}`);
+      }
     }
     setLoading(false);
   };
