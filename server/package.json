@@ -4,8 +4,9 @@
   "description": "Async job processing platform with BullMQ, Redis, and MongoDB",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js",
+    "start": "node start.js",
     "dev": "nodemon server.js",
+    "server": "node server.js",
     "worker": "node src/workers/index.js",
     "worker:dev": "nodemon src/workers/index.js"
   },
