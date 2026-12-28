@@ -11,6 +11,7 @@
 require("dotenv").config();
 const { Worker } = require("bullmq");
 const mongoose = require("mongoose");
+const connectDB = require("../config/db");
 const { redisConnection } = require("../config/redis");
 const Job = require("../models/Job");
 const { processEmail } = require("./emailHandler");
@@ -19,13 +20,7 @@ const { processImageResize } = require("./imageHandler");
 const { deadLetterQueue } = require("../queues/jobQueue");
 
 // Connect to MongoDB (workers need DB access to update job status)
-mongoose
-  .connect(process.env.MONGODB_URI)
-  .then(() => console.log("✅ Worker connected to MongoDB"))
-  .catch((err) => {
-    console.error("❌ Worker MongoDB error:", err.message);
-    process.exit(1);
-  });
+connectDB();
 
 // Route jobs to the correct handler based on job name
 const jobHandlers = {

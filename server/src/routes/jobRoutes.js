@@ -1,4 +1,5 @@
 const express = require("express");
+const mongoose = require("mongoose");
 const router = express.Router();
 const Job = require("../models/Job");
 const { jobQueue, deadLetterQueue } = require("../queues/jobQueue");
@@ -31,8 +32,14 @@ router.post("/", idempotency, async (req, res) => {
       return res.status(400).json({ error: "Webhook jobs require payload.url" });
     }
 
+    // Pre-allocate IDs so bullJobId exists in MongoDB before the worker can pick up the job
+    const jobId = new mongoose.Types.ObjectId();
+    const bullJobId = jobId.toString();
+
     // Create MongoDB record first
     const jobDoc = await Job.create({
+      _id: jobId,
+      bullJobId,
       name,
       payload: { ...payload, simulateFailure: simulateFailure || false },
       priority: priority || 3,
@@ -41,19 +48,26 @@ router.post("/", idempotency, async (req, res) => {
       events: [{ type: "created", message: `Job created with priority ${priority || 3}` }],
     });
 
-    // Add to BullMQ queue
-    const bullJob = await jobQueue.add(name, {
-      ...payload,
-      simulateFailure: simulateFailure || false,
-    }, {
-      priority: priority || 3,
-      jobId: jobDoc._id.toString(), // Link BullMQ job to MongoDB doc
-    });
+    // Add to BullMQ queue (clean up MongoDB record if enqueue fails)
+    let bullJob;
+    try {
+      bullJob = await jobQueue.add(name, {
+        ...payload,
+        simulateFailure: simulateFailure || false,
+      }, {
+        priority: priority || 3,
+        jobId: bullJobId, // Link BullMQ job to MongoDB doc
+      });
+    } catch (queueErr) {
+      await Job.findByIdAndDelete(jobDoc._id).catch(() => {});
+      throw queueErr;
+    }
 
-    // Update MongoDB with BullMQ job ID
-    jobDoc.bullJobId = bullJob.id;
-    jobDoc.events.push({ type: "queued", message: "Added to processing queue" });
-    await jobDoc.save();
+    // Append queued event atomically so we don't overwrite concurrent worker status updates
+    await Job.updateOne(
+      { _id: jobDoc._id },
+      { $push: { events: { type: "queued", message: "Added to processing queue" } } }
+    );
 
     const response = {
       success: true,
@@ -202,20 +216,35 @@ router.post("/:id/retry", async (req, res) => {
       });
     }
 
-    // Create a new BullMQ job (fresh retry)
-    const bullJob = await jobQueue.add(job.name, job.payload, {
-      priority: job.priority,
-    });
+    const prevStatus = job.status;
+    const prevBullJobId = job.bullJobId;
+    const prevError = job.error;
+    const retryBullJobId = `${job._id.toString()}-retry-${Date.now()}`;
 
-    // Update MongoDB
+    // Persist new bullJobId and waiting status BEFORE enqueueing so worker updates match
     job.status = "waiting";
-    job.bullJobId = bullJob.id;
+    job.bullJobId = retryBullJobId;
     job.error = undefined;
     job.events.push({
       type: "queued",
       message: "Manually retried — re-added to queue",
     });
     await job.save();
+
+    let bullJob;
+    try {
+      bullJob = await jobQueue.add(job.name, job.payload, {
+        priority: job.priority,
+        jobId: retryBullJobId,
+      });
+    } catch (queueErr) {
+      job.status = prevStatus;
+      job.bullJobId = prevBullJobId;
+      job.error = prevError;
+      job.events.pop();
+      await job.save().catch(() => {});
+      throw queueErr;
+    }
 
     res.json({
       success: true,

@@ -1,25 +1,37 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 
-const API_BASE = import.meta.env.VITE_API_URL || '';
+const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '');
 const API = `${API_BASE}/api/jobs`;
 
 // ── API helper ──────────────────────────
 const api = {
-  async get(url) {
-    const res = await fetch(url);
-    return res.json();
+  async request(url, options) {
+    const res = await fetch(url, options);
+    const contentType = res.headers.get('content-type') || '';
+    const isJson = contentType.includes('application/json');
+    const data = isJson ? await res.json() : null;
+
+    if (!res.ok) {
+      throw new Error(data?.error || `HTTP ${res.status}`);
+    }
+    if (!isJson) {
+      throw new Error('Server returned a non-JSON response');
+    }
+
+    return data;
   },
-  async post(url, body) {
-    const res = await fetch(url, {
+  get(url) {
+    return this.request(url);
+  },
+  post(url, body) {
+    return this.request(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
-    return res.json();
   },
-  async del(url) {
-    const res = await fetch(url, { method: 'DELETE' });
-    return res.json();
+  del(url) {
+    return this.request(url, { method: 'DELETE' });
   },
 };
 
@@ -49,7 +61,7 @@ const timeAgo = (iso) => {
 
 // ── Stats Component ─────────────────────
 function Stats({ stats }) {
-  if (!stats) return null;
+  if (!stats || !stats.byStatus) return null;
   const { byStatus } = stats;
   const items = [
     { label: 'Total', value: stats.total },
@@ -91,9 +103,16 @@ function CreateJob({ onCreated, onCancel }) {
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      alert('Invalid JSON payload');
+      return;
+    }
+
     setLoading(true);
     try {
-      const parsed = JSON.parse(payload);
       const res = await api.post(API, { name, payload: parsed, priority: Number(priority), simulateFailure });
       if (res.error) {
         alert(`Error: ${res.error}`);
@@ -101,13 +120,10 @@ function CreateJob({ onCreated, onCancel }) {
         onCreated();
       }
     } catch (err) {
-      if (err instanceof SyntaxError) {
-        alert('Invalid JSON payload');
-      } else {
-        alert(`Request failed: ${err.message}`);
-      }
+      alert(`Request failed: ${err.message}`);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   return (
@@ -153,24 +169,56 @@ function CreateJob({ onCreated, onCancel }) {
 // ── Job Detail Modal ────────────────────
 function JobDetail({ jobId, onClose }) {
   const [job, setJob] = useState(null);
+  const [error, setError] = useState(null);
 
   const load = useCallback(async () => {
-    const data = await api.get(`${API}/${jobId}`);
-    setJob(data);
+    try {
+      const data = await api.get(`${API}/${jobId}`);
+      setJob(data);
+      setError(null);
+    } catch (err) {
+      setError(err.message || 'Failed to load job details');
+    }
   }, [jobId]);
 
   useEffect(() => {
     load();
-    const interval = setInterval(load, 2000);
+    const interval = setInterval(() => {
+      if (!document.hidden) load();
+    }, 2000);
     return () => clearInterval(interval);
   }, [load]);
 
   const handleRetry = async () => {
-    await api.post(`${API}/${jobId}/retry`, {});
-    load();
+    try {
+      await api.post(`${API}/${jobId}/retry`, {});
+      load();
+    } catch (err) {
+      alert(`Retry failed: ${err.message}`);
+    }
   };
 
-  if (!job) return null;
+  if (error && !job) {
+    return (
+      <div className="overlay" onClick={onClose}>
+        <div className="modal" onClick={(e) => e.stopPropagation()}>
+          <div className="modal-header">
+            <div>
+              <div className="modal-title">Unable to load job</div>
+              <div className="modal-subtitle">{jobId}</div>
+            </div>
+            <button className="close-btn" onClick={onClose}>×</button>
+          </div>
+          <div className="error-banner" style={{ marginBottom: 0 }}>
+            <span>{error}</span>
+            <button className="btn btn-sm" onClick={load}>Retry</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!job || !job._id) return null;
 
   const dotClass = (type) => {
     if (type === 'completed') return 'timeline-dot dot-completed';
@@ -247,30 +295,90 @@ function JobDetail({ jobId, onClose }) {
 }
 
 // ── Main App ────────────────────────────
+const POLL_INTERVAL_MS = 3000;
+const BACKOFF_STEPS_MS = [5000, 10000, 20000, 30000];
+
 export default function App() {
   const [stats, setStats] = useState(null);
   const [jobs, setJobs] = useState([]);
   const [filter, setFilter] = useState('');
   const [selectedJob, setSelectedJob] = useState(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [apiError, setApiError] = useState(null);
+  const retryCountRef = useRef(0);
+  const timerRef = useRef(null);
 
   const loadData = useCallback(async () => {
-    const [statsData, jobsData] = await Promise.all([
-      api.get(`${API}/stats`),
-      api.get(`${API}${filter ? `?status=${filter}` : ''}`),
-    ]);
-    setStats(statsData);
-    setJobs(jobsData.jobs || []);
+    try {
+      const [statsData, jobsData] = await Promise.all([
+        api.get(`${API}/stats`),
+        api.get(`${API}${filter ? `?status=${filter}` : ''}`),
+      ]);
+      setStats(statsData);
+      setJobs(jobsData.jobs || []);
+      setApiError(null);
+      return true;
+    } catch (err) {
+      setApiError(err.message || 'Unable to reach backend');
+      return false;
+    }
   }, [filter]);
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 3000);
-    return () => clearInterval(interval);
+    let cancelled = false;
+
+    const scheduleNext = (ok) => {
+      if (cancelled) return;
+      let delay;
+      if (ok) {
+        retryCountRef.current = 0;
+        delay = POLL_INTERVAL_MS;
+      } else {
+        const idx = Math.min(retryCountRef.current, BACKOFF_STEPS_MS.length - 1);
+        delay = BACKOFF_STEPS_MS[idx];
+        retryCountRef.current += 1;
+      }
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(poll, delay);
+    };
+
+    const poll = async () => {
+      if (cancelled) return;
+      if (document.hidden) {
+        clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(poll, POLL_INTERVAL_MS);
+        return;
+      }
+      const ok = await loadData();
+      scheduleNext(ok);
+    };
+
+    const handleVisibility = () => {
+      if (!document.hidden && !cancelled) {
+        clearTimeout(timerRef.current);
+        retryCountRef.current = 0;
+        poll();
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    poll();
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timerRef.current);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [loadData]);
+
+  const handleRetryConnection = async () => {
+    retryCountRef.current = 0;
+    await loadData();
+  };
 
   const handleCreated = () => {
     setShowCreate(false);
+    retryCountRef.current = 0;
     loadData();
   };
 
@@ -282,6 +390,13 @@ export default function App() {
         <h1>TaskForge</h1>
         <span>async job processing</span>
       </div>
+
+      {apiError && (
+        <div className="error-banner">
+          <span>Backend unavailable ({apiError}). A free-tier instance may be waking up.</span>
+          <button className="btn btn-sm" onClick={handleRetryConnection}>Retry</button>
+        </div>
+      )}
 
       <Stats stats={stats} />
 
